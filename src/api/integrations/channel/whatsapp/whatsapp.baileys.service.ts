@@ -1926,6 +1926,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
             if (events['message-receipt.update']) {
               const payload = events['message-receipt.update'] as MessageUserReceiptUpdate[];
+              await this.countGroupReads(payload);
               const remotesJidMap: Record<string, number> = {};
 
               for (const event of payload) {
@@ -4730,6 +4731,46 @@ export class BaileysStartupService extends ChannelStartupService {
       task.start();
     }
   }
+
+    // Group read counts for our own posts: counts only, 3 days, cache only.
+  private async countGroupReads(payload: MessageUserReceiptUpdate[]) {
+    const TTL = 3 * 24 * 60 * 60;
+    const userPart = (jid?: string) => (jid || '').split('@')[0].split(':')[0];
+    const me = [userPart(this.client?.user?.id), userPart(this.client?.user?.lid)].filter(Boolean);
+    for (const event of payload) {
+      const { remoteJid, id, fromMe } = event.key;
+      const reader = event.receipt?.userJid;
+      const readAt = event.receipt?.readTimestamp;
+      if (!fromMe || !id || !reader || typeof readAt !== 'number' || !remoteJid?.endsWith('@g.us')) continue;
+      if (me.includes(userPart(reader))) continue;
+
+      const seenKey = `grpread_seen_${this.instanceId}_${id}_${reader}`;
+      if (await this.baileysCache.get(seenKey)) continue;
+      await this.baileysCache.set(seenKey, 1, TTL);
+
+      const groupKey = `grpread_${this.instanceId}_${remoteJid}`;
+      const posts: Record<string, { reads: number; firstRead: number; lastRead: number }> =
+        (await this.baileysCache.get(groupKey)) || {};
+      const now = Math.floor(Date.now() / 1000);
+      for (const k of Object.keys(posts)) if (posts[k].firstRead < now - TTL) delete posts[k];
+      const p = posts[id] || { reads: 0, firstRead: readAt, lastRead: readAt };
+      p.reads += 1;
+      p.firstRead = Math.min(p.firstRead, readAt);
+      p.lastRead = Math.max(p.lastRead, readAt);
+      posts[id] = p;
+      await this.baileysCache.set(groupKey, posts, TTL);
+    }
+  }
+
+  public async fetchStatusMessage(query: any) {
+    const where = query?.where;
+    if (where?.status === 'READ' && where?.remoteJid?.endsWith('@g.us') && !where?.id) {
+      const posts = (await this.baileysCache.get(`grpread_${this.instanceId}_${where.remoteJid}`)) || {};
+      return Object.entries(posts).map(([keyId, v]: [string, any]) => ({ keyId, remoteJid: where.remoteJid, ...v }));
+    }
+    return super.fetchStatusMessage(query);
+  }
+
 
   private async updateMessagesReadedByTimestamp(remoteJid: string, timestamp?: number): Promise<number> {
     if (timestamp === undefined || timestamp === null) return 0;
